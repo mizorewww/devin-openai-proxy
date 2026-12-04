@@ -76,14 +76,22 @@ curl http://127.0.0.1:8795/v1/chat/completions \
 | `AUTH_KEY` | unset = no auth | Bearer key for `/v1/*`; set it when exposing beyond loopback |
 | `ADDR` | `127.0.0.1:8795` | Listen address |
 | `DEVIN_DEFAULT_MODEL` | `swe-2-medium` | Selector used when the request model is empty or unmapped |
-| `DEVIN_CLIENT_VERSION` | `3.10.27` | Client version reported in request metadata |
+| `DEVIN_CLIENT_VERSION` | `3000.11.234` | Devin CLI version reported in request metadata |
 | `DEVIN_DUMP` | unset | Debug: write the last encoded request proto to this path (contains the api key — local debugging only) |
 
 ## Models & reasoning effort
 
-`/v1/models` lists model **families** (`swe-2-1`, `swe-2`, `swe-1-7`, …). Reasoning
-effort is a request parameter, not a separate model — the standard OpenAI
-shape:
+`/v1/models` is fetched live from upstream `GetCliModelConfigs` (the RPC
+behind `devin models list`, cached 10 minutes): the effort families below,
+then every `model_uid` the account can select (`claude-opus-5-5-high`,
+`gpt-6-sol-medium`, …). Any listed uid can be sent verbatim as `model`.
+
+Requests use the Devin CLI identity (`devin-cli` / `chisel`, Basic auth on
+the API key). The Devin Desktop identity is version-gated upstream for every
+model outside the swe-2 family.
+
+For the families below, reasoning effort is a request parameter, not a
+separate model — the standard OpenAI shape:
 
 ```json
 {"model": "swe-2", "reasoning_effort": "high"}

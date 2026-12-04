@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -88,21 +89,53 @@ func withAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+var modelCache struct {
+	mu      sync.Mutex
+	ids     []string
+	fetched time.Time
+}
+
+const modelCacheTTL = 10 * time.Minute
+
+// listModels serves the effort-parameterized family names (see effortVariants)
+// followed by every model_uid the upstream offers this account; any listed
+// uid can be sent verbatim as "model".
 func listModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeErr(w, 405, "invalid_request_error", "method not allowed")
 		return
 	}
-	// Families only — reasoning effort is a request parameter
-	// (reasoning_effort), not a separate model, per the OpenAI API shape.
-	names := []string{"swe-2-1", "swe-2", "swe-2-flash", "swe-1-7", "swe-1-7-lightning", "swe-1-6", "swe-1-6-fast", "swe-1-6-slow"}
-	out := map[string]any{"object": "list", "data": []any{}}
-	for _, n := range names {
-		out["data"] = append(out["data"].([]any), map[string]any{
+	modelCache.mu.Lock()
+	defer modelCache.mu.Unlock()
+	if modelCache.ids == nil || time.Since(modelCache.fetched) > modelCacheTTL {
+		uids, err := fetchModelUIDs(r.Context(), cfgAPIKey)
+		if err != nil {
+			log.Printf("models error: %v", err)
+			writeErr(w, 502, "backend_error", "upstream: "+err.Error())
+			return
+		}
+		families := make([]string, 0, len(effortVariants))
+		for f := range effortVariants {
+			families = append(families, f)
+		}
+		sort.Strings(families)
+		seen := map[string]bool{}
+		var all []string
+		for _, n := range append(families, uids...) {
+			if !seen[n] {
+				seen[n] = true
+				all = append(all, n)
+			}
+		}
+		modelCache.ids, modelCache.fetched = all, time.Now()
+	}
+	data := make([]any, 0, len(modelCache.ids))
+	for _, n := range modelCache.ids {
+		data = append(data, map[string]any{
 			"id": n, "object": "model", "created": 0, "owned_by": "devin",
 		})
 	}
-	writeJSON(w, 200, out)
+	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
 }
 
 func chatCompletions(w http.ResponseWriter, r *http.Request) {

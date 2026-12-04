@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	crand "crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,8 +16,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
-	"time"
 )
 
 // Upstream wire — byte-for-byte the same shape as the verified pi-devin
@@ -30,9 +30,13 @@ import (
 // verifies and continues an encrypted CoT across turns.
 
 const (
-	defaultHost          = "https://server.codeium.com"
-	clientIDE            = "devin-desktop" // "windsurf" is gated for Devin-Local models
-	clientVersion        = "3.10.27"
+	defaultHost = "https://server.codeium.com"
+	// Identity of the Devin CLI (chisel-agent). The Devin Desktop identity
+	// ("devin-desktop" + user JWT) is version-gated upstream for every model
+	// outside the swe-2 family ("Your Windsurf version is out of date").
+	clientIDE            = "devin-cli"
+	clientIDEType        = "chisel"
+	clientVersion        = "3000.11.234"
 	defaultMaxOutputTok  = 128000
 	defaultUpstreamModel = "swe-2-medium"
 )
@@ -87,108 +91,35 @@ func loadAPIKey() (string, error) {
 
 type ids struct{ session, cascade, trajectory string }
 
-func buildMetadata(apiKey, userJwt string, ids ids) []byte {
+// buildMetadata mirrors the CLI's sparse Metadata: no session id, timestamps
+// or user_jwt (the CLI authenticates via the Authorization header instead).
+// Field 31 carries 366 bytes of fresh per-request randomness as lowercase hex,
+// the same shape the CLI sends.
+func buildMetadata(apiKey string) []byte {
 	v := clientVersion
 	if ov := os.Getenv("DEVIN_CLIENT_VERSION"); ov != "" {
 		v = ov
 	}
-	now := time.Now()
-	ts := append(vField(1, uint64(now.Unix())), vField(2, uint64(now.Nanosecond()))...)
-	parts := [][]byte{
+	rnd := make([]byte, 366)
+	crand.Read(rnd)
+	return bytes.Join([][]byte{
 		sField(1, clientIDE),
 		sField(2, v),
 		sField(3, apiKey),
 		sField(4, "en"),
 		sField(5, osName()),
 		sField(7, v),
-		vField(9, uint64(now.UnixMilli())),
-		sField(10, ids.session),
-		sField(12, clientIDE),
-		mField(16, ts),
-		sField(25, uuidv4()),
-		sField(26, "Unset"),
-		sField(28, clientIDE),
-	}
-	if userJwt != "" {
-		parts = append(parts, sField(21, userJwt))
-	}
-	return bytes.Join(parts, nil)
+		sField(12, clientIDEType),
+		sField(28, clientIDEType),
+		sField(31, hex.EncodeToString(rnd)),
+	}, nil)
 }
 
-// ---- user JWT mint + cache ----
-
-var jwtCache struct {
-	mu        sync.Mutex
-	jwt       string
-	expiresAt int64
-}
-
-func mintUserJWT(ctx context.Context, apiKey string) (string, int64, error) {
-	meta := buildMetadata(apiKey, "", ids{session: uuidv4()})
-	body := mField(1, meta)
-	req, err := http.NewRequestWithContext(ctx, "POST", host()+"/exa.auth_pb.AuthService/GetUserJwt", bytes.NewReader(body))
-	if err != nil {
-		return "", 0, err
-	}
-	req.Header.Set("Content-Type", "application/proto")
-	req.Header.Set("Connect-Protocol-Version", "1")
-	resp, err := upstreamHTTP.Do(req)
-	if err != nil {
-		return "", 0, err
-	}
-	defer resp.Body.Close()
-	buf, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", 0, err
-	}
-	if resp.StatusCode != 200 {
-		return "", 0, fmt.Errorf("GetUserJwt HTTP %d: %.240s", resp.StatusCode, buf)
-	}
-	fields, err := iterFields(buf)
-	if err != nil {
-		return "", 0, err
-	}
-	var jwt string
-	for _, f := range fields {
-		if f.num == 1 && f.wire == 2 && bytes.HasPrefix(f.b, []byte("eyJ")) {
-			jwt = string(f.b)
-			break
-		}
-	}
-	if jwt == "" {
-		return "", 0, fmt.Errorf("GetUserJwt returned no JWT")
-	}
-	exp := time.Now().Unix() + 600
-	if parts := strings.Split(jwt, "."); len(parts) == 3 {
-		p := parts[1]
-		p += strings.Repeat("=", (4-len(p)%4)%4)
-		var claims struct {
-			Exp int64 `json:"exp"`
-		}
-		if dec, err := base64RawURLDecode(p); err == nil && json.Unmarshal(dec, &claims) == nil && claims.Exp > 0 {
-			exp = claims.Exp
-		}
-	}
-	return jwt, exp, nil
-}
-
-func userJWT(ctx context.Context, apiKey string) (string, error) {
-	jwtCache.mu.Lock()
-	defer jwtCache.mu.Unlock()
-	if jwtCache.jwt != "" && jwtCache.expiresAt > time.Now().Unix()+60 {
-		return jwtCache.jwt, nil
-	}
-	jwt, exp, err := mintUserJWT(ctx, apiKey)
-	if err != nil {
-		return "", err
-	}
-	jwtCache.jwt, jwtCache.expiresAt = jwt, exp
-	return jwt, nil
-}
-
-func base64RawURLDecode(s string) ([]byte, error) {
-	s = strings.NewReplacer("-", "+", "_", "/").Replace(s)
-	return base64StdDecode(s)
+// setUpstreamHeaders applies the CLI's Connect + auth headers.
+func setUpstreamHeaders(h http.Header, apiKey, contentType string) {
+	h.Set("Content-Type", contentType)
+	h.Set("Connect-Protocol-Version", "1")
+	h.Set("Authorization", "Basic "+apiKey+"-"+apiKey)
 }
 
 // ---- history items ----
@@ -281,8 +212,8 @@ func encodeCompletionConfig(maxTokens int) []byte {
 	}, nil)
 }
 
-func buildRequest(apiKey, jwt string, payload *devinPayload, ids ids) []byte {
-	meta := buildMetadata(apiKey, jwt, ids)
+func buildRequest(apiKey string, payload *devinPayload, ids ids) []byte {
+	meta := buildMetadata(apiKey)
 	parts := [][]byte{mField(1, meta)}
 	if payload.system != "" {
 		parts = append(parts, sField(2, payload.system))
@@ -329,11 +260,7 @@ var upstreamHTTP = &http.Client{Timeout: 0} // streaming: no total timeout; ctx 
 // with kind="error".
 func streamChat(ctx context.Context, apiKey string, payload *devinPayload, ids ids, out chan<- chatEvent) error {
 	defer close(out)
-	jwt, err := userJWT(ctx, apiKey)
-	if err != nil {
-		return err
-	}
-	proto := buildRequest(apiKey, jwt, payload, ids)
+	proto := buildRequest(apiKey, payload, ids)
 	if dump := os.Getenv("DEVIN_DUMP"); dump != "" {
 		os.WriteFile(dump, proto, 0o600)
 	}
@@ -346,8 +273,7 @@ func streamChat(ctx context.Context, apiKey string, payload *devinPayload, ids i
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/connect+proto")
-	req.Header.Set("Connect-Protocol-Version", "1")
+	setUpstreamHeaders(req.Header, apiKey, "application/connect+proto")
 	req.Header.Set("Connect-Content-Encoding", "gzip")
 	req.Header.Set("Connect-Accept-Encoding", "gzip")
 	resp, err := upstreamHTTP.Do(req)
@@ -597,4 +523,54 @@ func finishName(v uint64) string {
 	default:
 		return "stop"
 	}
+}
+
+// ---- model catalog ----
+
+// fetchModelUIDs calls GetCliModelConfigs (the RPC behind `devin models list`)
+// and returns the account's selectable model_uids in server order.
+// Response: field 1 = repeated ClientModelConfig, model_uid = field 22.
+func fetchModelUIDs(ctx context.Context, apiKey string) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST",
+		host()+"/exa.api_server_pb.ApiServerService/GetCliModelConfigs",
+		bytes.NewReader(mField(1, buildMetadata(apiKey))))
+	if err != nil {
+		return nil, err
+	}
+	setUpstreamHeaders(req.Header, apiKey, "application/proto")
+	resp, err := upstreamHTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("GetCliModelConfigs HTTP %d: %.300s", resp.StatusCode, buf)
+	}
+	fields, err := iterFields(buf)
+	if err != nil {
+		return nil, err
+	}
+	var uids []string
+	for _, f := range fields {
+		if f.num != 1 || f.wire != 2 {
+			continue
+		}
+		inner, err := iterFields(f.b)
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range inner {
+			if g.num == 22 && g.wire == 2 {
+				uids = append(uids, string(g.b))
+			}
+		}
+	}
+	if len(uids) == 0 {
+		return nil, fmt.Errorf("GetCliModelConfigs returned no models")
+	}
+	return uids, nil
 }

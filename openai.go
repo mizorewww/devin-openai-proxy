@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -30,8 +29,6 @@ func uuidv4() string {
 	hex.Encode(s[24:36], b[10:16])
 	return string(s[:])
 }
-
-func base64StdDecode(s string) ([]byte, error) { return base64.StdEncoding.DecodeString(s) }
 
 // ---- OpenAI request types ----
 
